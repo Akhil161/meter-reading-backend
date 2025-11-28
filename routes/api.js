@@ -99,7 +99,7 @@ router.get("/readings", async (req, res) => {
     }
   }
 
-  const readings = await Reading.find(query).sort({ reading_date: -1 });
+  const readings = await Reading.find(query).sort({ reading_date: -1 }).populate('submeter_id',{description:1},'Submeter');
   res.json(
     readings.map((r) => ({
       id: r._id,
@@ -121,6 +121,15 @@ router.get("/readings/submeter/:id", async (req, res) => {
   );
 });
 
+// GET latest entery of meter id
+router.get("/latestReading/submeter/:id", async (req, res) => {
+  const reading = await Reading.findOne({ submeter_id: req.params.id }).sort({
+    reading_date: -1,
+  });
+  res.json(
+    reading
+  );
+});
 // DELETE SINGLE
 router.delete("/readings/:id", async (req, res) => {
   const result = await Reading.findByIdAndDelete(req.params.id);
@@ -173,7 +182,7 @@ router.get("/stats", async (req, res) => {
 
   const recent = await Reading.find()
     .sort({ reading_date: -1 })
-    .limit(5);
+    .limit(5).populate('submeter_id',{description:1},'Submeter')
 
   res.json({
     total_submeters,
