@@ -8,6 +8,9 @@ const ReadingSchema = new mongoose.Schema({
   rate: { type: Number, required: true },
   consumption: { type: Number, required: true },
   final_amount: { type: Number, required: true },
+  is_paid: { type: Boolean, default: false },
+  paid_at: { type: Date, default: null },
+  bill_id: { type: String, default: null },
   reading_date: { type: Date, default: Date.now },
   created_at: { type: Date, default: Date.now },
 });
