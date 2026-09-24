@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import dotenv from "dotenv";
 import cors from "cors";
 import apiRouter from "./routes/api.js";
+import payRouter from "./routes/pay.js";
 
 dotenv.config();
 
@@ -19,6 +20,7 @@ mongoose
   .catch((err) => console.error("DB error:", err));
 
 app.use("/api", apiRouter);
+app.use("/", payRouter);
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
