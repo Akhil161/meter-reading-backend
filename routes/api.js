@@ -303,6 +303,9 @@ router.get("/stats", async (req, res) => {
         _id: null,
         total_consumption: { $sum: "$consumption" },
         total_amount: { $sum: "$final_amount" },
+        paid_amount: {
+          $sum: { $cond: [{ $eq: ["$is_paid", true] }, "$final_amount", 0] },
+        },
       },
     },
   ]);
@@ -310,7 +313,58 @@ router.get("/stats", async (req, res) => {
   const totals = aggregation[0] || {
     total_consumption: 0,
     total_amount: 0,
+    paid_amount: 0,
   };
+
+  // last 6 months (including this one), bucketed in Indian time
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
+  const monthKeys = [];
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth() - i, 1));
+    monthKeys.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`);
+  }
+  const [firstYear, firstMonth] = monthKeys[0].split("-").map(Number);
+  const since = new Date(Date.UTC(firstYear, firstMonth - 1, 1) - IST_OFFSET_MS);
+
+  const monthlyAgg = await Reading.aggregate([
+    { $match: { reading_date: { $gte: since } } },
+    {
+      $group: {
+        _id: {
+          $dateToString: { format: "%Y-%m", date: "$reading_date", timezone: "Asia/Kolkata" },
+        },
+        amount: { $sum: "$final_amount" },
+        collected: {
+          $sum: { $cond: [{ $eq: ["$is_paid", true] }, "$final_amount", 0] },
+        },
+        units: { $sum: "$consumption" },
+      },
+    },
+  ]);
+  const monthly = monthKeys.map((month) => {
+    const m = monthlyAgg.find((x) => x._id === month);
+    const amount = m?.amount || 0;
+    const collected = m?.collected || 0;
+    return { month, amount, collected, pending: amount - collected, units: m?.units || 0 };
+  });
+
+  // tenants with the most unpaid amount
+  const pendingAgg = await Reading.aggregate([
+    { $match: { is_paid: { $ne: true } } },
+    { $group: { _id: "$submeter_id", amount: { $sum: "$final_amount" }, count: { $sum: 1 } } },
+    { $sort: { amount: -1 } },
+    { $limit: 5 },
+  ]);
+  const pendingSubmeters = await Submeter.find({ _id: { $in: pendingAgg.map((p) => p._id) } });
+  const pending_by_tenant = pendingAgg.map((p) => {
+    const s = pendingSubmeters.find((sub) => `${sub._id}` === `${p._id}`);
+    const title =
+      [s?.tenant_name, s?.description].filter((part) => part && part.trim()).join(" - ") ||
+      s?.name ||
+      "Deleted submeter";
+    return { submeter_id: p._id, title, name: s?.name || "", amount: p.amount, count: p.count };
+  });
 
   const recent = await Reading.find()
     .sort({ reading_date: -1 })
@@ -321,6 +375,10 @@ router.get("/stats", async (req, res) => {
     total_readings,
     total_consumption: totals.total_consumption,
     total_amount: totals.total_amount,
+    paid_amount: totals.paid_amount,
+    pending_amount: totals.total_amount - totals.paid_amount,
+    monthly,
+    pending_by_tenant,
     recent_readings: recent.map((r) => ({
       id: r._id,
       ...r.toObject(),
