@@ -478,7 +478,14 @@ const prepareBill = async (body) => {
     throw new Error("Submeter not found");
   }
 
-  const split = splitBill(total_amount, entries || [], await getRounding());
+  const settled_gap_by = body.settled_gap_by === "owner" ? "owner" : "tenants";
+  const split = splitBill(
+    total_amount,
+    entries || [],
+    await getRounding(),
+    body.settled || [],
+    settled_gap_by
+  );
 
   const hasMain = [main_old_reading, main_new_reading].every(
     (v) => typeof v === "number" && !isNaN(v)
@@ -504,13 +511,15 @@ const prepareBill = async (body) => {
           : null,
       effective_rate: split.effective_rate,
       note: (body.note || "").trim(),
+      settled: split.settled,
+      settled_gap_by,
     },
     rows: split.rows.map((row) => ({
       submeter_id: `${row.submeter_id}`,
       submeter_name: submeters.find((s) => `${s._id}` === `${row.submeter_id}`).name,
       old_reading: row.old_reading,
       new_reading: row.new_reading,
-      rate: split.effective_rate,
+      rate: split.tenant_rate,
       consumption: row.consumption,
       final_amount: row.final_amount,
     })),
