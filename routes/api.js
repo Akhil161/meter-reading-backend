@@ -4,10 +4,19 @@ import Submeter from "../models/Submeter.js";
 import Reading from "../models/Reading.js";
 import Settings from "../models/Settings.js";
 import Bill from "../models/Bill.js";
-import { splitBill } from "../utils/splitBill.js";
+import { splitBill, roundAmount, ROUNDING_MODES } from "../utils/splitBill.js";
+import {
+  totalDue,
+  carryDuesInto,
+  refreshDueChain,
+  releaseDues,
+  openDueTotal,
+} from "../utils/dues.js";
 
 const router = express.Router();
 const { Types } = mongoose;
+
+const getRounding = async () => (await Settings.findOne())?.rounding || "up";
 
 // ========= SUBMETER ROUTES ==========
 
@@ -94,7 +103,7 @@ router.post("/readings", async (req, res) => {
     if (!submeter) return res.status(404).json({ error: "Submeter not found" });
 
     const consumption = new_reading - old_reading;
-    const final_amount = consumption * rate;
+    const final_amount = roundAmount(consumption * rate, await getRounding());
 
     const reading = await Reading.create({
       submeter_id,
@@ -105,6 +114,7 @@ router.post("/readings", async (req, res) => {
       consumption,
       final_amount,
     });
+    await carryDuesInto(reading);
 
     res.json({
       id: reading._id,
@@ -165,6 +175,11 @@ router.get("/latestReading/submeter/:id", async (req, res) => {
     reading
   );
 });
+// overdue balance that will be added to this sub meter's next reading
+router.get("/dues/submeter/:id", async (req, res) => {
+  res.json({ previous_due: await openDueTotal(req.params.id) });
+});
+
 // UPDATE READING (recalculates consumption and amount)
 router.put("/readings/:id", async (req, res) => {
   try {
@@ -191,28 +206,45 @@ router.put("/readings/:id", async (req, res) => {
     reading.new_reading = new_reading;
     reading.rate = rate;
     reading.consumption = new_reading - old_reading;
-    reading.final_amount = reading.consumption * rate;
+    reading.final_amount = roundAmount(reading.consumption * rate, await getRounding());
     await reading.save();
+    await refreshDueChain(reading._id);
+    const updated = await Reading.findById(reading._id);
 
     res.json({
-      id: reading._id,
-      ...reading.toObject(),
+      id: updated._id,
+      ...updated.toObject(),
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// MARK PAID / UNPAID
+// RECORD PAYMENT: { is_paid } for paid in full / unpaid, or { paid_amount } for a partial payment
 router.patch("/readings/:id/paid", async (req, res) => {
   try {
-    const is_paid = Boolean(req.body.is_paid);
-    const reading = await Reading.findByIdAndUpdate(
-      req.params.id,
-      { is_paid, paid_at: is_paid ? new Date() : null },
-      { new: true }
-    );
+    const reading = await Reading.findById(req.params.id);
     if (!reading) return res.status(404).json({ error: "Reading not found" });
+    if (reading.carried_to) {
+      return res.status(400).json({
+        error: "The unpaid balance was moved to the next bill, record the payment there",
+      });
+    }
+
+    const due = totalDue(reading);
+    let paid = req.body.is_paid ? due : 0;
+    if (req.body.paid_amount !== undefined) {
+      paid = Number(req.body.paid_amount);
+      if (isNaN(paid) || paid < 0) {
+        return res.status(400).json({ error: "Enter a valid amount" });
+      }
+      paid = Math.min(paid, due);
+    }
+
+    reading.paid_amount = paid;
+    reading.is_paid = paid >= due;
+    reading.paid_at = paid > 0 ? new Date() : null;
+    await reading.save();
 
     res.json({
       id: reading._id,
@@ -234,7 +266,9 @@ router.delete("/readings/:id", async (req, res) => {
         .json({ error: "This reading is part of a bill, edit or delete the bill instead" });
     }
 
+    const affected = await releaseDues([reading]);
     await reading.deleteOne();
+    for (const id of affected) await refreshDueChain(id);
     res.json({ message: "Reading deleted successfully" });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -247,7 +281,10 @@ router.post("/readings/bulk-delete", async (req, res) => {
     const ids = req.body.map((id) => new Types.ObjectId(id));
 
     // readings that belong to a bill are skipped, deleting them would break the bill total
-    const result = await Reading.deleteMany({ _id: { $in: ids }, bill_id: null });
+    const deletable = await Reading.find({ _id: { $in: ids }, bill_id: null });
+    const affected = await releaseDues(deletable);
+    const result = await Reading.deleteMany({ _id: { $in: deletable.map((r) => r._id) } });
+    for (const id of affected) await refreshDueChain(id);
     const skipped = await Reading.countDocuments({ _id: { $in: ids } });
 
     res.json({
@@ -270,17 +307,30 @@ router.post("/readings/bulk-paid", async (req, res) => {
     const paid = Boolean(is_paid);
     const objectIds = ids.map((id) => new Types.ObjectId(id));
 
-    // only touch readings whose status changes, so existing paid dates are kept
-    const result = await Reading.updateMany(
-      { _id: { $in: objectIds }, is_paid: { $ne: paid } },
-      { is_paid: paid, paid_at: paid ? new Date() : null }
-    );
-    const readings = await Reading.find({ _id: { $in: objectIds } }, { is_paid: 1, paid_at: 1 });
+    // only touch readings whose status changes, so existing paid dates are kept;
+    // readings whose balance moved to a later bill are settled on that bill instead
+    const toChange = await Reading.find({
+      _id: { $in: objectIds },
+      carried_to: null,
+      ...(paid ? { is_paid: { $ne: true } } : { $or: [{ is_paid: true }, { paid_amount: { $gt: 0 } }] }),
+    });
+    for (const r of toChange) {
+      r.is_paid = paid;
+      r.paid_amount = paid ? totalDue(r) : 0;
+      r.paid_at = paid ? new Date() : null;
+      await r.save();
+    }
+    const readings = await Reading.find({ _id: { $in: objectIds } });
 
     res.json({
-      message: `Marked ${result.modifiedCount} reading(s) as ${paid ? "paid" : "unpaid"}`,
-      modified_count: result.modifiedCount,
-      readings: readings.map((r) => ({ id: r._id, is_paid: r.is_paid, paid_at: r.paid_at })),
+      message: `Marked ${toChange.length} reading(s) as ${paid ? "paid" : "unpaid"}`,
+      modified_count: toChange.length,
+      readings: readings.map((r) => ({
+        id: r._id,
+        is_paid: r.is_paid,
+        paid_at: r.paid_at,
+        paid_amount: r.paid_amount,
+      })),
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -288,6 +338,20 @@ router.post("/readings/bulk-paid", async (req, res) => {
 });
 
 // ========= STATS ROUTE ==========
+
+// what is still owed on a reading; zero once paid or moved to a later bill
+const OPEN_BALANCE = {
+  $cond: [
+    { $or: [{ $eq: ["$is_paid", true] }, { $ne: [{ $ifNull: ["$carried_to", null] }, null] }] },
+    0,
+    {
+      $subtract: [
+        { $add: ["$final_amount", { $ifNull: ["$previous_due", 0] }] },
+        { $ifNull: ["$paid_amount", 0] },
+      ],
+    },
+  ],
+};
 
 router.get("/stats", async (req, res) => {
   const total_submeters = await Submeter.countDocuments({
@@ -304,7 +368,13 @@ router.get("/stats", async (req, res) => {
         total_consumption: { $sum: "$consumption" },
         total_amount: { $sum: "$final_amount" },
         paid_amount: {
-          $sum: { $cond: [{ $eq: ["$is_paid", true] }, "$final_amount", 0] },
+          $sum: {
+            $cond: [
+              { $eq: ["$is_paid", true] },
+              { $add: ["$final_amount", { $ifNull: ["$previous_due", 0] }] },
+              { $ifNull: ["$paid_amount", 0] },
+            ],
+          },
         },
       },
     },
@@ -336,8 +406,15 @@ router.get("/stats", async (req, res) => {
         },
         amount: { $sum: "$final_amount" },
         collected: {
-          $sum: { $cond: [{ $eq: ["$is_paid", true] }, "$final_amount", 0] },
+          $sum: {
+            $cond: [
+              { $eq: ["$is_paid", true] },
+              { $add: ["$final_amount", { $ifNull: ["$previous_due", 0] }] },
+              { $ifNull: ["$paid_amount", 0] },
+            ],
+          },
         },
+        pending: { $sum: OPEN_BALANCE },
         units: { $sum: "$consumption" },
       },
     },
@@ -346,13 +423,13 @@ router.get("/stats", async (req, res) => {
     const m = monthlyAgg.find((x) => x._id === month);
     const amount = m?.amount || 0;
     const collected = m?.collected || 0;
-    return { month, amount, collected, pending: amount - collected, units: m?.units || 0 };
+    return { month, amount, collected, pending: m?.pending || 0, units: m?.units || 0 };
   });
 
-  // tenants with the most unpaid amount
+  // tenants with the most unpaid amount (a moved balance is counted on the bill it moved to)
   const pendingAgg = await Reading.aggregate([
-    { $match: { is_paid: { $ne: true } } },
-    { $group: { _id: "$submeter_id", amount: { $sum: "$final_amount" }, count: { $sum: 1 } } },
+    { $match: { is_paid: { $ne: true }, carried_to: null } },
+    { $group: { _id: "$submeter_id", amount: { $sum: OPEN_BALANCE }, count: { $sum: 1 } } },
     { $sort: { amount: -1 } },
     { $limit: 5 },
   ]);
@@ -401,7 +478,7 @@ const prepareBill = async (body) => {
     throw new Error("Submeter not found");
   }
 
-  const split = splitBill(total_amount, entries || []);
+  const split = splitBill(total_amount, entries || [], await getRounding());
 
   const hasMain = [main_old_reading, main_new_reading].every(
     (v) => typeof v === "number" && !isNaN(v)
@@ -455,13 +532,14 @@ router.post("/bills", async (req, res) => {
   try {
     const { bill: billData, rows } = await prepareBill(req.body);
     bill = await Bill.create(billData);
-    await Reading.insertMany(
+    const created = await Reading.insertMany(
       rows.map((row) => ({
         ...row,
         bill_id: `${bill._id}`,
         reading_date: billData.bill_date,
       }))
     );
+    for (const reading of created) await carryDuesInto(reading);
     res.json(await billResponse(bill));
   } catch (err) {
     // don't leave a bill without its readings behind
@@ -510,12 +588,17 @@ router.put("/bills/:id", async (req, res) => {
       if (match) {
         Object.assign(match, row, { reading_date: billData.bill_date });
         await match.save();
+        await refreshDueChain(match._id);
       } else {
-        await Reading.create({ ...row, bill_id: billId, reading_date: billData.bill_date });
+        const created = await Reading.create({ ...row, bill_id: billId, reading_date: billData.bill_date });
+        await carryDuesInto(created);
       }
     }
     const keptIds = rows.map((r) => r.submeter_id);
-    await Reading.deleteMany({ bill_id: billId, submeter_id: { $nin: keptIds } });
+    const removed = await Reading.find({ bill_id: billId, submeter_id: { $nin: keptIds } });
+    const affected = await releaseDues(removed);
+    await Reading.deleteMany({ _id: { $in: removed.map((r) => r._id) } });
+    for (const id of affected) await refreshDueChain(id);
 
     res.json(await billResponse(bill));
   } catch (err) {
@@ -528,7 +611,10 @@ router.delete("/bills/:id", async (req, res) => {
   try {
     const bill = await Bill.findByIdAndDelete(req.params.id);
     if (!bill) return res.status(404).json({ error: "Bill not found" });
+    const removed = await Reading.find({ bill_id: `${bill._id}` });
+    const affected = await releaseDues(removed);
     const result = await Reading.deleteMany({ bill_id: `${bill._id}` });
+    for (const id of affected) await refreshDueChain(id);
     res.json({
       message: "Bill deleted successfully",
       deleted_readings: result.deletedCount,
@@ -545,27 +631,36 @@ router.get("/settings", async (req, res) => {
   res.json({
     upi_id: settings?.upi_id || "",
     payee_name: settings?.payee_name || "",
+    rounding: settings?.rounding || "up",
   });
 });
 
+// only the fields sent are changed, so saving UPI details keeps the rounding and vice versa
 router.put("/settings", async (req, res) => {
   try {
-    const upi_id = (req.body.upi_id || "").trim();
-    const payee_name = (req.body.payee_name || "").trim();
+    const updates = { updated_at: new Date() };
 
-    if (upi_id && !/^[\w.\-]{2,256}@[a-zA-Z]{2,64}$/.test(upi_id)) {
-      return res.status(400).json({ error: "Invalid UPI ID" });
+    if (req.body.upi_id !== undefined || req.body.payee_name !== undefined) {
+      const upi_id = (req.body.upi_id || "").trim();
+      if (upi_id && !/^[\w.\-]{2,256}@[a-zA-Z]{2,64}$/.test(upi_id)) {
+        return res.status(400).json({ error: "Invalid UPI ID" });
+      }
+      updates.upi_id = upi_id;
+      updates.payee_name = (req.body.payee_name || "").trim();
+    }
+    if (req.body.rounding !== undefined) {
+      if (!ROUNDING_MODES.includes(req.body.rounding)) {
+        return res.status(400).json({ error: "Invalid rounding option" });
+      }
+      updates.rounding = req.body.rounding;
     }
 
-    const settings = await Settings.findOneAndUpdate(
-      {},
-      { upi_id, payee_name, updated_at: new Date() },
-      { new: true, upsert: true }
-    );
+    const settings = await Settings.findOneAndUpdate({}, updates, { new: true, upsert: true });
 
     res.json({
       upi_id: settings.upi_id,
       payee_name: settings.payee_name,
+      rounding: settings.rounding,
     });
   } catch (err) {
     res.status(400).json({ error: err.message });

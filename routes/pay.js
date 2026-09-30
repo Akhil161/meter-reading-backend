@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import Reading from "../models/Reading.js";
 import Submeter from "../models/Submeter.js";
 import Settings from "../models/Settings.js";
+import { balanceDue, paidSoFar } from "../utils/dues.js";
 
 const router = express.Router();
 
@@ -68,7 +69,8 @@ router.get("/pay/:id", async (req, res) => {
     const title =
       [submeter?.tenant_name, submeter?.description].filter((p) => p && p.trim()).join(" - ") ||
       reading.submeter_name;
-    const amount = reading.final_amount.toFixed(2);
+    const amount = balanceDue(reading).toFixed(2);
+    const paidPart = paidSoFar(reading);
     const date = formatDate(reading.reading_date);
 
     const details = `
@@ -80,11 +82,29 @@ router.get("/pay/:id", async (req, res) => {
         <div class="row"><span>Old Reading</span><span>${reading.old_reading.toFixed(2)}</span></div>
         <div class="row"><span>New Reading</span><span>${reading.new_reading.toFixed(2)}</span></div>
         <div class="row"><span>Units</span><span>${reading.consumption.toFixed(2)}</span></div>
-        <div class="row"><span>Rate</span><span>₹${reading.rate.toFixed(2)}/unit</span></div>
-        <div class="row total"><span>${reading.is_paid ? "Amount Paid" : "Amount Due"}</span><span>₹${amount}</span></div>`;
+        <div class="row"><span>Rate</span><span>₹${reading.rate.toFixed(2)}/unit</span></div>${
+          reading.previous_due > 0
+            ? `
+        <div class="row"><span>This Bill</span><span>₹${reading.final_amount.toFixed(2)}</span></div>
+        <div class="row"><span>Previous Due</span><span>₹${reading.previous_due.toFixed(2)}</span></div>`
+            : ""
+        }${
+          !reading.is_paid && paidPart > 0
+            ? `
+        <div class="row"><span>Paid So Far</span><span>₹${paidPart.toFixed(2)}</span></div>`
+            : ""
+        }
+        <div class="row total"><span>${reading.is_paid ? "Amount Paid" : "Amount Due"}</span><span>₹${
+          reading.is_paid ? paidPart.toFixed(2) : amount
+        }</span></div>`;
 
     if (reading.is_paid) {
       return res.send(page("Bill paid", `<div class="card">${details}<div class="paid">✓ PAID</div></div></div>`));
+    }
+    if (reading.carried_to) {
+      return res.send(
+        page("Bill", `<div class="card">${details}<p class="note">The unpaid ₹${amount} was added to your latest bill. Please pay from that bill.</p></div></div>`)
+      );
     }
     if (!settings?.upi_id) {
       return res.send(
